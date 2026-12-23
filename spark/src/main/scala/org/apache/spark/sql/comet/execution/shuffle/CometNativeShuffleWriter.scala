@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.comet.{CometExec, CometMetricNode, CometScalarSubquery, PlanDataInjector}
+import org.apache.spark.sql.comet.shims.ShimBlockingShuffleManager
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.StructField
 import org.apache.spark.util.{ThreadUtils, Utils}
@@ -118,8 +119,9 @@ class CometNativeShuffleWriter[K, V](
 
   private def writeInternal(inputs: Iterator[Product2[K, V]]): Unit = {
     val localOutput = if (remoteDestination.isEmpty) {
-      val resolver =
-        SparkEnv.get.shuffleManager.shuffleBlockResolver.asInstanceOf[IndexShuffleBlockResolver]
+      val resolver = ShimBlockingShuffleManager
+        .blockResolver(SparkEnv.get.shuffleManager)
+        .asInstanceOf[IndexShuffleBlockResolver]
       val dataFile = resolver.getDataFile(shuffleId, mapId)
       // Spark appends a unique suffix in the same directory. Replacing `.data` would also
       // rewrite a directory whose name contains `.data`.
@@ -163,7 +165,7 @@ class CometNativeShuffleWriter[K, V](
         shuffleId,
         unifiedPlan,
         ctx.commonByKey,
-        shuffleInputIter.planDataByKey)
+        shuffleInputIter.planDataByKey.map { case (key, data) => key -> data.bytes })
     } else {
       unifiedPlan
     }
@@ -361,7 +363,7 @@ class CometNativeShuffleWriter[K, V](
         // Spark evaluates the keys in one projection, whose subexpression elimination sees what
         // they share (see QueryPlanSerde.canShortCircuitNulls)
         val partitionExprs =
-          QueryPlanSerde.withSharedSubexpressions(hashPartitioning.expressions) {
+          QueryPlanSerde.withSharedSubexpressions(hashPartitioning.expressions, certain = true) {
             hashPartitioning.expressions
               .flatMap(e => QueryPlanSerde.exprToProto(e, outputAttributes))
           }
@@ -399,7 +401,9 @@ class CometNativeShuffleWriter[K, V](
         {
           // As for hash partitioning, Spark evaluates the keys in one projection
           val orderingExprs =
-            QueryPlanSerde.withSharedSubexpressions(rangePartitioning.ordering.map(_.child)) {
+            QueryPlanSerde.withSharedSubexpressions(
+              rangePartitioning.ordering.map(_.child),
+              certain = true) {
               rangePartitioning.ordering
                 .flatMap(e => QueryPlanSerde.exprToProto(e, outputAttributes))
             }
